@@ -33,12 +33,28 @@ class BookAiService(
         bookTitle: String,
         author: String,
         targetLanguage: LanguageOption,
-        fallbackPageBitmaps: List<Bitmap> = emptyList()
+        fallbackPageBitmaps: List<Bitmap> = emptyList(),
+        isOnline: Boolean = true
     ): Result<String> = withContext(Dispatchers.IO) {
         val localOpeningText = if (context != null) {
             LocalPdfTextExtractor.extractOpeningPagesText(context, pdfFile, maxPages = 5)
         } else {
             ""
+        }
+
+        if (!isOnline) {
+            val offlineSummary = buildLocalBookSummary(
+                bookTitle = bookTitle,
+                author = author,
+                openingText = localOpeningText,
+                targetLanguage = targetLanguage,
+                fallbackBitmaps = fallbackPageBitmaps
+            )
+            return@withContext if (offlineSummary != null) {
+                Result.success(offlineSummary)
+            } else {
+                Result.failure(IllegalStateException("Offline summary unavailable for this PDF."))
+            }
         }
 
         val promptText = buildString {
@@ -94,16 +110,19 @@ class BookAiService(
         pdfFile: File?,
         pageIndex: Int,
         pageBitmap: Bitmap,
-        targetLanguage: LanguageOption
+        targetLanguage: LanguageOption,
+        cachedPageText: String? = null,
+        isOnline: Boolean = true
     ): Result<String> = withContext(Dispatchers.IO) {
         val pageNumber = pageIndex + 1
-        // 1. Always try fast, quota-free on-device PDFBox + ML Kit OCR extraction first
-        val localText = LocalPdfTextExtractor.extractPageSpeechText(
-            context = context,
-            pdfFile = pdfFile,
-            pageIndex = pageIndex,
-            pageBitmap = pageBitmap
-        )
+        // 1. Always try pre-cached offline text or fast, quota-free on-device PDFBox + ML Kit OCR extraction first
+        val localText = cachedPageText?.takeIf { it.isNotBlank() }
+            ?: LocalPdfTextExtractor.extractPageSpeechText(
+                context = context,
+                pdfFile = pdfFile,
+                pageIndex = pageIndex,
+                pageBitmap = pageBitmap
+            )
 
         if (localText.isNotBlank()) {
             // If user wants English (or text isn't pure Latin and likely already localized), speak immediately with 0 API calls
@@ -112,15 +131,17 @@ class BookAiService(
                 return@withContext Result.success(localText)
             }
 
-            // User requested narration translated into another language: try Gemini -> ML Kit Translate -> clean local text
-            val translatedCloud = tryCloudModels { useLite ->
-                val model = if (useLite) liteModel else primaryModel
-                val prompt = "Translate this book page narration naturally into ${targetLanguage.displayName} (${targetLanguage.nativeName}) " +
-                    "ready for text-to-speech playback. Output ONLY the spoken text without markdown.\n\n${localText.take(4000)}"
-                withTimeout(45_000L) { model.generateContent(prompt) }.text?.trim()
-            }
-            if (translatedCloud.isSuccess) {
-                return@withContext translatedCloud
+            if (isOnline) {
+                // User requested narration translated into another language: try Gemini -> ML Kit Translate -> clean local text
+                val translatedCloud = tryCloudModels { useLite ->
+                    val model = if (useLite) liteModel else primaryModel
+                    val prompt = "Translate this book page narration naturally into ${targetLanguage.displayName} (${targetLanguage.nativeName}) " +
+                        "ready for text-to-speech playback. Output ONLY the spoken text without markdown.\n\n${localText.take(4000)}"
+                    withTimeout(45_000L) { model.generateContent(prompt) }.text?.trim()
+                }
+                if (translatedCloud.isSuccess) {
+                    return@withContext translatedCloud
+                }
             }
 
             val offlineTranslated = LocalPdfTextExtractor.translateOfflineMlKit(localText, targetLanguage.tag)
@@ -130,6 +151,12 @@ class BookAiService(
 
             // Still play the original local page text instead of failing Audio Play!
             return@withContext Result.success(localText)
+        }
+
+        if (!isOnline) {
+            return@withContext Result.failure(
+                IllegalStateException("No readable text found on page $pageNumber while offline.")
+            )
         }
 
         // 2. Only if both PDFBox and on-device OCR returned empty, ask Gemini Vision
@@ -158,7 +185,8 @@ class BookAiService(
     suspend fun extractPageLines(
         pdfFile: File?,
         pageIndex: Int,
-        pageBitmap: Bitmap
+        pageBitmap: Bitmap,
+        isOnline: Boolean = true
     ): Result<List<ExtractedPageLine>> = withContext(Dispatchers.IO) {
         val pageNumber = pageIndex + 1
 
@@ -171,6 +199,11 @@ class BookAiService(
         )
         if (localLines.isNotEmpty()) {
             return@withContext Result.success(localLines)
+        }
+        if (!isOnline) {
+            return@withContext Result.failure(
+                IllegalStateException("No selectable lines detected on page $pageNumber.")
+            )
         }
 
         // 2. Fallback to Gemini only if local extraction yielded zero text (e.g., handwritten/decorative page)
@@ -218,11 +251,23 @@ class BookAiService(
 
     suspend fun translateLines(
         lines: List<String>,
-        targetLanguage: LanguageOption
+        targetLanguage: LanguageOption,
+        isOnline: Boolean = true
     ): Result<String> = withContext(Dispatchers.IO) {
         val cleanInput = lines.joinToString("\n") { it.trim() }.trim()
         if (cleanInput.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Select at least one line to translate."))
+        }
+
+        if (!isOnline) {
+            val offlineOnly = LocalPdfTextExtractor.translateOfflineMlKit(cleanInput, targetLanguage.tag)
+            return@withContext if (offlineOnly.isSuccess) {
+                offlineOnly
+            } else {
+                Result.failure(
+                    IllegalStateException("Offline translation pack for ${targetLanguage.displayName} is not downloaded yet.")
+                )
+            }
         }
 
         val promptText = buildString {

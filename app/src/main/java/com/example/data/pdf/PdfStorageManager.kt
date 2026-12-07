@@ -15,6 +15,8 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.util.LruCache
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.withTranslation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -243,10 +245,9 @@ class PdfStorageManager(private val context: Context) {
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
             .setLineSpacing(6f, 1.25f)
             .build()
-        canvas.save()
-        canvas.translate(x, y)
-        layout.draw(canvas)
-        canvas.restore()
+        canvas.withTranslation(x, y) {
+            layout.draw(this)
+        }
         return layout.height
     }
 
@@ -259,7 +260,7 @@ class PdfStorageManager(private val context: Context) {
                     val targetWidth = 480
                     val scale = targetWidth.toFloat() / page.width.coerceAtLeast(1)
                     val targetHeight = (page.height * scale).toInt().coerceAtLeast(1)
-                    val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+                    val bitmap = createBitmap(targetWidth, targetHeight)
                     bitmap.eraseColor(Color.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
@@ -334,7 +335,7 @@ class PdfPageSession(private val pdfFile: File) : Closeable {
             pdfRenderer.openPage(pageIndex).use { page ->
                 val ratio = bucketWidth.toFloat() / page.width.coerceAtLeast(1)
                 val heightPx = (page.height * ratio).toInt().coerceAtLeast(1)
-                val bitmap = Bitmap.createBitmap(bucketWidth, heightPx, Bitmap.Config.ARGB_8888)
+                val bitmap = createBitmap(bucketWidth, heightPx)
                 bitmap.eraseColor(Color.WHITE)
                 page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                 cache.put(cacheKey, bitmap)

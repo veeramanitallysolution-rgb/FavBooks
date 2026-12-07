@@ -4,9 +4,13 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.core.net.toUri
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -21,9 +25,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,8 +57,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ChromeReaderMode
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.AutoStories
@@ -63,7 +69,6 @@ import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
-import androidx.compose.material.icons.filled.ChromeReaderMode
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
@@ -73,12 +78,16 @@ import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.TimerOff
 import androidx.compose.material.icons.filled.Translate
-import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material.icons.filled.ViewAgenda
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.AlertDialog
@@ -89,6 +98,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -98,6 +108,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
@@ -132,6 +143,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -143,10 +156,13 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.BookAudioPlayer
 import com.example.data.model.BookItem
@@ -157,6 +173,7 @@ import com.example.data.model.UiState
 import com.example.data.model.WorldwideLanguages
 import com.example.data.pdf.PageWordToken
 import com.example.data.pdf.PdfPageSession
+import com.example.ui.components.PageCurlCanvas
 import com.example.ui.theme.ReaderChromeNavy
 import com.example.ui.theme.ReaderChromeOnSurface
 import com.example.ui.theme.ReaderChromeSurface
@@ -166,12 +183,17 @@ import com.example.ui.theme.ReaderInkSepia
 import com.example.ui.theme.ReaderPaperDark
 import com.example.ui.theme.ReaderPaperLight
 import com.example.ui.theme.ReaderPaperSepia
+import com.example.ui.theme.glassBorderBrush
+import com.example.ui.theme.glassCardBrush
+import com.example.ui.theme.isAppDarkTheme
 import com.example.ui.viewmodel.BookshelfViewModel
 import com.example.ui.viewmodel.LineTranslationUiState
 import com.example.ui.viewmodel.PageLinesUiState
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -208,6 +230,7 @@ fun PdfReaderScreen(
     val profile by viewModel.userProfile.collectAsStateWithLifecycle()
     val bookmarksUiState by viewModel.bookmarksState.collectAsStateWithLifecycle()
     val savedViewMode by viewModel.readerViewMode.collectAsStateWithLifecycle()
+    val savedReaderTheme by viewModel.readerTheme.collectAsStateWithLifecycle()
     val preferredLanguageTag by viewModel.preferredLanguageTag.collectAsStateWithLifecycle()
     val pageLinesState by viewModel.pageLinesState.collectAsStateWithLifecycle()
     val lineTranslationState by viewModel.lineTranslationState.collectAsStateWithLifecycle()
@@ -219,8 +242,8 @@ fun PdfReaderScreen(
             ?: emptyList()
     }
 
-    var readerTheme by remember(profile?.readerTheme) {
-        mutableStateOf(profile?.parsedReaderTheme ?: ReaderThemeMode.LIGHT)
+    var readerTheme by remember(savedReaderTheme) {
+        mutableStateOf(savedReaderTheme)
     }
     var readerViewMode by remember(savedViewMode) {
         mutableStateOf(savedViewMode)
@@ -254,9 +277,13 @@ fun PdfReaderScreen(
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
 
-    val flipProgress = remember { Animatable(0f) }
+    var flipProgress by remember { mutableFloatStateOf(0f) }
     var flipDirection by remember { mutableIntStateOf(0) } // +1 next, -1 prev, 0 idle
+    var curlAnchorY by remember { mutableFloatStateOf(0.78f) }
+    var curlVerticalBias by remember { mutableFloatStateOf(-0.25f) }
     var isAnimatingTurn by remember { mutableStateOf(false) }
+    var activeTurnJob by remember { mutableStateOf<Job?>(null) }
+    val smoothFlipEasing = remember { CubicBezierEasing(0.22f, 0.61f, 0.36f, 1f) }
 
     val renderedBitmaps = remember { mutableStateMapOf<Int, Bitmap>() }
     val pageCoordinates = remember { mutableStateMapOf<Int, LayoutCoordinates>() }
@@ -290,7 +317,7 @@ fun PdfReaderScreen(
         val cleaned = queryText.trim().take(240)
         if (cleaned.isBlank()) return
         val url = "https://www.google.com/search?q=${Uri.encode(cleaned)}"
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching {
@@ -352,6 +379,34 @@ fun PdfReaderScreen(
         }
     }
 
+    var sessionActiveSeconds by remember(book.id) { mutableIntStateOf(0) }
+    var sessionMinutesLogged by remember(book.id) { mutableIntStateOf(0) }
+    val pageFocusSecondsMap = remember(book.id) { mutableStateMapOf<Int, Int>() }
+    var isPageStopwatchRunning by remember(book.id) { mutableStateOf(true) }
+    var isStopwatchCollapsed by remember(book.id) { mutableStateOf(false) }
+    var showPageTimer by remember(book.id) { mutableStateOf(true) }
+    val currentPageTracked by rememberUpdatedState(currentPageIndex)
+    val currentStopwatchRunning by rememberUpdatedState(isPageStopwatchRunning)
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(book.id, lifecycleOwner) {
+        while (true) {
+            delay(1000L)
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                sessionActiveSeconds += 1
+                if (sessionActiveSeconds >= 60) {
+                    sessionActiveSeconds -= 60
+                    sessionMinutesLogged += 1
+                    viewModel.logReadingMinutes(1)
+                }
+                if (currentStopwatchRunning) {
+                    val activePg = currentPageTracked
+                    pageFocusSecondsMap[activePg] = (pageFocusSecondsMap[activePg] ?: 0) + 1
+                }
+            }
+        }
+    }
+
     DisposableEffect(inlineTranslationAudio) {
         onDispose { inlineTranslationAudio.close() }
     }
@@ -361,6 +416,10 @@ fun PdfReaderScreen(
             val delta = sessionPagesTurned
             if (currentPageIndex != lastSavedPage || delta > 0) {
                 viewModel.saveReadingProgress(book, currentPageIndex, delta)
+            }
+            if (sessionMinutesLogged == 0 && sessionActiveSeconds >= 20) {
+                sessionMinutesLogged += 1
+                viewModel.logReadingMinutes(1)
             }
             session.close()
         }
@@ -436,7 +495,7 @@ fun PdfReaderScreen(
         }
     }
 
-    fun animateTurn(direction: Int, stepSize: Int) {
+    fun animateTurn(direction: Int, stepSize: Int, touchYFraction: Float = 0.78f) {
         if (readerViewMode == ReaderViewMode.PAGE_SCROLL) {
             val target = (currentPageIndex + direction).coerceIn(0, (pageCount - 1).coerceAtLeast(0))
             if (target != currentPageIndex) {
@@ -452,18 +511,33 @@ fun PdfReaderScreen(
         val target = (currentPageIndex + direction * stepSize).coerceIn(0, (pageCount - 1).coerceAtLeast(0))
         if (target == currentPageIndex) return
 
-        scope.launch {
+        val clampedAnchor = touchYFraction.coerceIn(0.12f, 0.90f)
+        curlAnchorY = clampedAnchor
+        curlVerticalBias = when {
+            clampedAnchor >= 0.58f -> -0.28f
+            clampedAnchor <= 0.42f -> 0.24f
+            else -> 0f
+        }
+
+        activeTurnJob?.cancel()
+        activeTurnJob = scope.launch {
             isAnimatingTurn = true
             flipDirection = direction
-            flipProgress.snapTo(0f)
-            flipProgress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing)
-            )
-            persistProgressIncrement(target)
-            flipDirection = 0
-            flipProgress.snapTo(0f)
-            isAnimatingTurn = false
+            flipProgress = 0f
+            try {
+                animate(
+                    initialValue = 0f,
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 440, easing = smoothFlipEasing)
+                ) { value, _ ->
+                    flipProgress = value
+                }
+                persistProgressIncrement(target)
+            } finally {
+                flipDirection = 0
+                flipProgress = 0f
+                isAnimatingTurn = false
+            }
         }
     }
 
@@ -702,9 +776,14 @@ fun PdfReaderScreen(
                                 } else if (zoomScale > 1.05f) {
                                     showControls = !showControls
                                 } else {
+                                    val tapYFrac = if (size.height > 0) {
+                                        (offset.y / size.height.toFloat()).coerceIn(0.12f, 0.90f)
+                                    } else {
+                                        0.78f
+                                    }
                                     when {
-                                        offset.x < viewportWidthPx * 0.2f -> animateTurn(-1, stepSize)
-                                        offset.x > viewportWidthPx * 0.8f -> animateTurn(1, stepSize)
+                                        offset.x < viewportWidthPx * 0.2f -> animateTurn(-1, stepSize, tapYFrac)
+                                        offset.x > viewportWidthPx * 0.8f -> animateTurn(1, stepSize, tapYFrac)
                                         else -> {
                                             showControls = !showControls
                                             isFullscreen = !showControls
@@ -735,63 +814,173 @@ fun PdfReaderScreen(
                     }
                     .pointerInput(zoomScale, hasSelection) {
                         if (!hasSelection) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                val nextScale = (zoomScale * zoom).coerceIn(1f, 3.5f)
-                                zoomScale = nextScale
-                                if (nextScale > 1.02f) {
-                                    val maxPanX = (size.width * (nextScale - 1f)) / 2f
-                                    val maxPanY = (size.height * (nextScale - 1f)) / 2f
-                                    panOffset = Offset(
-                                        x = (panOffset.x + pan.x).coerceIn(-maxPanX, maxPanX),
-                                        y = (panOffset.y + pan.y).coerceIn(-maxPanY, maxPanY)
-                                    )
-                                } else {
-                                    panOffset = Offset.Zero
-                                }
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                var isTransforming = false
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressedCount = event.changes.count { it.pressed }
+                                    if (pressedCount >= 2 || zoomScale > 1.02f) {
+                                        val zoomChange = event.calculateZoom()
+                                        val panChange = event.calculatePan()
+                                        if (!isTransforming && (
+                                                pressedCount >= 2 ||
+                                                    abs(zoomChange - 1f) > 0.01f ||
+                                                    panChange.getDistance() > viewConfiguration.touchSlop
+                                                )
+                                        ) {
+                                            isTransforming = true
+                                        }
+                                        if (isTransforming) {
+                                            val nextScale = (zoomScale * zoomChange).coerceIn(1f, 3.5f)
+                                            zoomScale = nextScale
+                                            if (nextScale > 1.02f) {
+                                                val maxPanX = (size.width * (nextScale - 1f)) / 2f
+                                                val maxPanY = (size.height * (nextScale - 1f)) / 2f
+                                                panOffset = Offset(
+                                                    x = (panOffset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                                                    y = (panOffset.y + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                                )
+                                            } else {
+                                                panOffset = Offset.Zero
+                                            }
+                                            event.changes.forEach { if (it.pressed) it.consume() }
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
                             }
                         }
                     }
                     .pointerInput(zoomScale, isTwoPageSpread, leftPageIndex, pageCount, hasSelection) {
                         if (zoomScale <= 1.05f && !hasSelection) {
-                            var totalDrag = 0f
-                            detectHorizontalDragGestures(
-                                onDragStart = { totalDrag = 0f },
-                                onHorizontalDrag = { _, dragAmount ->
-                                    if (isAnimatingTurn) return@detectHorizontalDragGestures
-                                    totalDrag += dragAmount
-                                    val dir = if (totalDrag < 0) 1 else -1
-                                    val target = leftPageIndex + dir * stepSize
-                                    if (target in 0 until pageCount) {
-                                        flipDirection = dir
-                                        val progress = (abs(totalDrag) / (viewportWidthPx * 0.45f)).coerceIn(0f, 0.96f)
-                                        scope.launch { flipProgress.snapTo(progress) }
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                if (isAnimatingTurn) return@awaitEachGesture
+                                val touchSlop = viewConfiguration.touchSlop
+                                val velocityTracker = VelocityTracker()
+                                velocityTracker.addPosition(down.uptimeMillis, down.position)
+
+                                val startPos = down.position
+                                var isDraggingCurl = false
+                                var totalDragX = 0f
+                                var totalDragY = 0f
+                                val hPx = size.height.toFloat().coerceAtLeast(1f)
+                                val dragSpanPx = (viewportWidthPx * 0.70f).coerceAtLeast(220f)
+                                val startYFrac = (startPos.y / hPx).coerceIn(0.05f, 0.95f)
+                                var dragEndedNormally = false
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    if (event.changes.count { it.pressed } > 1) {
+                                        if (isDraggingCurl) break else return@awaitEachGesture
                                     }
-                                },
-                                onDragEnd = {
-                                    if (flipDirection == 0) return@detectHorizontalDragGestures
-                                    val dir = flipDirection
-                                    val currentProg = flipProgress.value
-                                    val target = (leftPageIndex + dir * stepSize).coerceIn(0, (pageCount - 1).coerceAtLeast(0))
-                                    scope.launch {
-                                        isAnimatingTurn = true
-                                        if (currentProg > 0.22f && target != leftPageIndex) {
-                                            flipProgress.animateTo(1f, tween(220, easing = FastOutSlowInEasing))
-                                            persistProgressIncrement(target)
-                                        } else {
-                                            flipProgress.animateTo(0f, tween(200))
+                                    val change = event.changes.firstOrNull { it.id == down.id }
+                                        ?: event.changes.firstOrNull()
+                                        ?: break
+
+                                    if (!change.pressed) {
+                                        dragEndedNormally = isDraggingCurl
+                                        if (isDraggingCurl) change.consume()
+                                        break
+                                    }
+
+                                    val delta = change.positionChange()
+                                    if (!isDraggingCurl) {
+                                        val dxFromDown = change.position.x - startPos.x
+                                        val dyFromDown = change.position.y - startPos.y
+                                        val absDx = abs(dxFromDown)
+                                        val absDy = abs(dyFromDown)
+                                        if (absDx > touchSlop * 0.75f && absDx >= absDy * 0.45f) {
+                                            isDraggingCurl = true
+                                            totalDragX = dxFromDown
+                                            totalDragY = dyFromDown
+                                            change.consume()
+                                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                            val dir = if (totalDragX < 0f) 1 else -1
+                                            val target = leftPageIndex + dir * stepSize
+                                            if (target in 0 until pageCount) {
+                                                flipDirection = dir
+                                                curlAnchorY = startYFrac
+                                                curlVerticalBias = (totalDragY / (viewportWidthPx * 0.45f)).coerceIn(-1f, 1f)
+                                                flipProgress = (abs(totalDragX) / dragSpanPx).coerceIn(0f, 0.98f)
+                                            }
+                                        } else if (absDy > touchSlop * 1.6f && absDx < touchSlop * 0.35f) {
+                                            return@awaitEachGesture
                                         }
-                                        flipDirection = 0
-                                        flipProgress.snapTo(0f)
-                                        isAnimatingTurn = false
-                                    }
-                                },
-                                onDragCancel = {
-                                    scope.launch {
-                                        flipProgress.animateTo(0f, tween(180))
-                                        flipDirection = 0
+                                    } else {
+                                        totalDragX += delta.x
+                                        totalDragY += delta.y
+                                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                        change.consume()
+
+                                        val dir = if (totalDragX < 0f) 1 else -1
+                                        val target = leftPageIndex + dir * stepSize
+                                        if (target in 0 until pageCount) {
+                                            flipDirection = dir
+                                            val liveYFrac = (change.position.y / hPx).coerceIn(0.05f, 0.95f)
+                                            curlAnchorY = (startYFrac * 0.65f + liveYFrac * 0.35f).coerceIn(0.05f, 0.95f)
+                                            curlVerticalBias = (totalDragY / (viewportWidthPx * 0.45f)).coerceIn(-1f, 1f)
+                                            flipProgress = (abs(totalDragX) / dragSpanPx).coerceIn(0f, 0.98f)
+                                        } else {
+                                            flipDirection = 0
+                                            flipProgress = 0f
+                                        }
                                     }
                                 }
-                            )
+
+                                val dir = flipDirection
+                                if (dir != 0) {
+                                    val currentProg = flipProgress
+                                    val vx = if (dragEndedNormally) velocityTracker.calculateVelocity().x else 0f
+                                    val flickForward = dir > 0 && vx < -320f
+                                    val flickBackward = dir < 0 && vx > 320f
+                                    val target = (leftPageIndex + dir * stepSize).coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+                                    val shouldFinishTurn = dragEndedNormally &&
+                                        (currentProg > 0.24f || flickForward || flickBackward) &&
+                                        target != leftPageIndex
+                                    val normalizedVel = if (dir > 0) (-vx / dragSpanPx) else (vx / dragSpanPx)
+
+                                    activeTurnJob?.cancel()
+                                    activeTurnJob = scope.launch {
+                                        isAnimatingTurn = true
+                                        try {
+                                            if (shouldFinishTurn) {
+                                                animate(
+                                                    initialValue = currentProg,
+                                                    targetValue = 1f,
+                                                    initialVelocity = normalizedVel.coerceAtLeast(0f),
+                                                    animationSpec = spring(
+                                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                                        stiffness = 340f
+                                                    )
+                                                ) { value, _ ->
+                                                    flipProgress = value.coerceIn(0f, 1f)
+                                                }
+                                                persistProgressIncrement(target)
+                                            } else {
+                                                animate(
+                                                    initialValue = currentProg,
+                                                    targetValue = 0f,
+                                                    initialVelocity = normalizedVel,
+                                                    animationSpec = spring(
+                                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                                        stiffness = 440f
+                                                    )
+                                                ) { value, _ ->
+                                                    flipProgress = value.coerceIn(0f, 1f)
+                                                }
+                                            }
+                                        } finally {
+                                            flipDirection = 0
+                                            flipProgress = 0f
+                                            isAnimatingTurn = false
+                                        }
+                                    }
+                                } else {
+                                    flipDirection = 0
+                                    flipProgress = 0f
+                                }
+                            }
                         }
                     }
             ) {
@@ -848,7 +1037,7 @@ fun PdfReaderScreen(
                             pageCount = pageCount,
                             bitmaps = renderedBitmaps,
                             flipDirection = flipDirection,
-                            flipProgress = flipProgress.value,
+                            flipProgress = flipProgress,
                             paperColor = paperBg,
                             inkColor = paperInk,
                             colorFilter = pageColorFilter,
@@ -867,7 +1056,9 @@ fun PdfReaderScreen(
                             pageCount = pageCount,
                             bitmaps = renderedBitmaps,
                             flipDirection = flipDirection,
-                            flipProgress = flipProgress.value,
+                            flipProgress = flipProgress,
+                            curlAnchorY = curlAnchorY,
+                            curlVerticalBias = curlVerticalBias,
                             paperColor = paperBg,
                             inkColor = paperInk,
                             colorFilter = pageColorFilter,
@@ -1038,7 +1229,7 @@ fun PdfReaderScreen(
                             modifier = actionBtnModifier.testTag("toggle_spread_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.ChromeReaderMode,
+                                imageVector = Icons.AutoMirrored.Filled.ChromeReaderMode,
                                 contentDescription = if (preferTwoPageSpread) "Switch to single page" else "Switch to two-page spread",
                                 tint = if (preferTwoPageSpread) Color(0xFF8AB4F8) else ReaderChromeOnSurface.copy(alpha = 0.78f),
                                 modifier = Modifier.size(actionIconSize)
@@ -1126,6 +1317,34 @@ fun PdfReaderScreen(
                     )
                 }
             }
+        }
+
+        // Per-Page Focus Stopwatch Pill (can be hidden or unhidden anytime)
+        val currentPageFocusSeconds = pageFocusSecondsMap[currentPageIndex] ?: 0
+        val stopwatchTopPadding by animateDpAsState(
+            targetValue = if (showControls) 58.dp else 12.dp,
+            animationSpec = tween(durationMillis = 220),
+            label = "stopwatch_top_padding"
+        )
+        AnimatedVisibility(
+            visible = showPageTimer,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(start = 12.dp, top = stopwatchTopPadding)
+        ) {
+            PageFocusStopwatchPill(
+                pageNumber = currentPageIndex + 1,
+                elapsedSeconds = currentPageFocusSeconds,
+                isRunning = isPageStopwatchRunning,
+                isCollapsed = isStopwatchCollapsed,
+                onToggleCollapsed = { isStopwatchCollapsed = !isStopwatchCollapsed },
+                onTogglePlayPause = { isPageStopwatchRunning = !isPageStopwatchRunning },
+                onReset = { pageFocusSecondsMap[currentPageIndex] = 0 },
+                onHide = { showPageTimer = false }
+            )
         }
 
         // Bottom Floating Page Navigation & Zoom Bar
@@ -1246,6 +1465,19 @@ fun PdfReaderScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
+                            IconButton(
+                                onClick = { showPageTimer = !showPageTimer },
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .testTag("reader_timer_visibility_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = if (showPageTimer) Icons.Filled.Timer else Icons.Filled.TimerOff,
+                                    contentDescription = if (showPageTimer) "Hide reading timer" else "Show reading timer",
+                                    tint = if (showPageTimer) Color(0xFF8AB4F8) else ReaderChromeOnSurface.copy(alpha = 0.6f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                             IconButton(
                                 onClick = {
                                     zoomScale = (zoomScale - 0.35f).coerceIn(1f, 3.5f)
@@ -1493,13 +1725,58 @@ fun PdfReaderScreen(
                             selected = readerTheme == mode,
                             onClick = {
                                 readerTheme = mode
-                                viewModel.updatePreferences(readerTheme = mode)
+                                viewModel.setReaderTheme(mode)
                             },
-                            label = { Text(mode.label) },
+                            label = {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = mode.label,
+                                        maxLines = 1,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            },
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Reading Timer",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (showPageTimer) {
+                                "Timer pill is visible while reading"
+                            } else {
+                                "Timer pill is hidden for distraction-free reading"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = showPageTimer,
+                        onCheckedChange = { showPageTimer = it },
+                        modifier = Modifier.testTag("reader_timer_switch")
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(18.dp))
             }
         }
@@ -1818,7 +2095,7 @@ private fun PageLineTranslatorSheet(
                                             if (cleaned.isNotBlank()) {
                                                 val intent = Intent(
                                                     Intent.ACTION_VIEW,
-                                                    Uri.parse("https://www.google.com/search?q=${Uri.encode(cleaned)}")
+                                                    "https://www.google.com/search?q=${Uri.encode(cleaned)}".toUri()
                                                 ).apply {
                                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                                 }
@@ -1862,7 +2139,7 @@ private fun PageLineTranslatorSheet(
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                     modifier = Modifier.testTag("undo_cut_line_button")
                                 ) {
-                                    Icon(Icons.Filled.Undo, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("Undo Cut")
                                 }
@@ -2151,6 +2428,8 @@ private fun SinglePageFlipView(
     bitmaps: Map<Int, Bitmap>,
     flipDirection: Int,
     flipProgress: Float,
+    curlAnchorY: Float,
+    curlVerticalBias: Float,
     paperColor: Color,
     inkColor: Color,
     colorFilter: ColorFilter?,
@@ -2188,95 +2467,35 @@ private fun SinglePageFlipView(
                     .onGloballyPositioned { onRegisterPageCoords(currentPageIndex, it) }
             )
         } else if (flipDirection > 0) {
-            // Turning forward: Next page underneath, current page folding left around spine
             val nextIdx = (currentPageIndex + 1).coerceAtMost(pageCount - 1)
-            PdfPageSheet(
-                bitmap = bitmaps[nextIdx],
-                pageNumber = nextIdx + 1,
+            PageCurlCanvas(
+                frontBitmap = bitmaps[currentPageIndex],
+                underBitmap = bitmaps[nextIdx],
+                frontPageNumber = currentPageIndex + 1,
+                underPageNumber = nextIdx + 1,
+                curlProgress = flipProgress.coerceIn(0f, 1f),
+                anchorYFraction = curlAnchorY,
+                verticalDragBias = curlVerticalBias,
                 paperColor = paperColor,
                 inkColor = inkColor,
                 colorFilter = colorFilter,
                 modifier = Modifier.fillMaxSize()
             )
-
-            // Dynamic reveal shadow on underlying page
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = (1f - flipProgress) * 0.25f))
-            )
-
-            val angle = -180f * flipProgress
-            val showingBack = flipProgress > 0.5f
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        transformOrigin = TransformOrigin(0f, 0.5f)
-                        rotationY = angle
-                        cameraDistance = 16f * density
-                    }
-            ) {
-                if (!showingBack) {
-                    PdfPageSheet(
-                        bitmap = bitmaps[currentPageIndex],
-                        pageNumber = currentPageIndex + 1,
-                        paperColor = paperColor,
-                        inkColor = inkColor,
-                        colorFilter = colorFilter,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    // Realistic back of turning paper leaf
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(paperColor.copy(alpha = 0.96f))
-                    )
-                }
-                PageFoldShadingOverlay(progress = flipProgress)
-            }
         } else {
-            // Turning backward: current page stays underneath while previous page folds back into place
             val prevIdx = (currentPageIndex - 1).coerceAtLeast(0)
-            PdfPageSheet(
-                bitmap = bitmaps[currentPageIndex],
-                pageNumber = currentPageIndex + 1,
+            PageCurlCanvas(
+                frontBitmap = bitmaps[prevIdx],
+                underBitmap = bitmaps[currentPageIndex],
+                frontPageNumber = prevIdx + 1,
+                underPageNumber = currentPageIndex + 1,
+                curlProgress = (1f - flipProgress).coerceIn(0f, 1f),
+                anchorYFraction = 1f - curlAnchorY,
+                verticalDragBias = curlVerticalBias,
                 paperColor = paperColor,
                 inkColor = inkColor,
                 colorFilter = colorFilter,
                 modifier = Modifier.fillMaxSize()
             )
-
-            val angle = -180f * (1f - flipProgress)
-            val showingFront = flipProgress > 0.5f
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        transformOrigin = TransformOrigin(0f, 0.5f)
-                        rotationY = angle
-                        cameraDistance = 16f * density
-                    }
-            ) {
-                if (showingFront) {
-                    PdfPageSheet(
-                        bitmap = bitmaps[prevIdx],
-                        pageNumber = prevIdx + 1,
-                        paperColor = paperColor,
-                        inkColor = inkColor,
-                        colorFilter = colorFilter,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(paperColor.copy(alpha = 0.96f))
-                    )
-                }
-                PageFoldShadingOverlay(progress = 1f - flipProgress)
-            }
         }
     }
 }
@@ -2395,6 +2614,7 @@ private fun TwoPageBookSpread(
 
         // 3D Center-Hinged Turning Leaf for Two-Page Spread
         if (flipDirection != 0 && flipProgress > 0.001f) {
+            val spreadProgress = flipProgress.coerceIn(0f, 1f)
             Row(modifier = Modifier.fillMaxSize()) {
                 Spacer(modifier = Modifier.weight(1f))
                 Box(
@@ -2403,8 +2623,8 @@ private fun TwoPageBookSpread(
                         .fillMaxHeight()
                         .graphicsLayer {
                             transformOrigin = TransformOrigin(0f, 0.5f)
-                            rotationY = if (flipDirection > 0) -180f * flipProgress else -180f * (1f - flipProgress)
-                            cameraDistance = 18f * density
+                            rotationY = if (flipDirection > 0) -180f * spreadProgress else -180f * (1f - spreadProgress)
+                            cameraDistance = 28f * density
                         }
                 ) {
                     val pastMidpoint = flipProgress > 0.5f
@@ -3116,9 +3336,12 @@ fun BookmarkRowCard(
     onDelete: () -> Unit,
     showBookTitle: Boolean = false
 ) {
+    val isDark = isAppDarkTheme()
     Card(
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+        border = BorderStroke(1.dp, glassBorderBrush(isDark)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
@@ -3126,6 +3349,7 @@ fun BookmarkRowCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(glassCardBrush(isDark))
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -3198,5 +3422,133 @@ private fun buildReaderColorFilter(mode: ReaderThemeMode): ColorFilter? {
             )
             ColorFilter.colorMatrix(matrix)
         }
+    }
+}
+
+@Composable
+private fun PageFocusStopwatchPill(
+    pageNumber: Int,
+    elapsedSeconds: Int,
+    isRunning: Boolean,
+    isCollapsed: Boolean,
+    onToggleCollapsed: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onReset: () -> Unit,
+    onHide: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val statusDotColor = if (isRunning) Color(0xFF4ADE80) else Color(0xFFFBBF24)
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = ReaderChromeNavy.copy(alpha = 0.92f),
+        contentColor = ReaderChromeOnSurface,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+        shadowElevation = 5.dp,
+        modifier = modifier.testTag("page_stopwatch_pill")
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                start = 10.dp,
+                end = if (isCollapsed) 12.dp else 6.dp,
+                top = 4.dp,
+                bottom = 4.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onToggleCollapsed)
+                    .padding(vertical = 4.dp, horizontal = 2.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor)
+                )
+                Icon(
+                    imageVector = Icons.Filled.Timer,
+                    contentDescription = "Page focus stopwatch",
+                    tint = Color(0xFF8AB4F8),
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "P$pageNumber",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ReaderChromeOnSurface.copy(alpha = 0.72f),
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = formatStopwatchTime(elapsedSeconds),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.Bold,
+                    color = ReaderChromeOnSurface,
+                    modifier = Modifier.testTag("page_stopwatch_time")
+                )
+            }
+
+            if (!isCollapsed) {
+                VerticalDivider(
+                    modifier = Modifier.height(16.dp),
+                    color = Color.White.copy(alpha = 0.18f)
+                )
+                IconButton(
+                    onClick = onTogglePlayPause,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .testTag("page_stopwatch_toggle")
+                ) {
+                    Icon(
+                        imageVector = if (isRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        contentDescription = if (isRunning) "Pause page timer" else "Resume page timer",
+                        tint = ReaderChromeOnSurface,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onReset,
+                    enabled = elapsedSeconds > 0,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .testTag("page_stopwatch_reset")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = "Reset page timer",
+                        tint = if (elapsedSeconds > 0) ReaderChromeOnSurface else ReaderChromeOnSurface.copy(alpha = 0.35f),
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onHide,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .testTag("page_stopwatch_hide")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.VisibilityOff,
+                        contentDescription = "Hide reading timer",
+                        tint = ReaderChromeOnSurface.copy(alpha = 0.78f),
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+fun formatStopwatchTime(totalSeconds: Int): String {
+    val safe = totalSeconds.coerceAtLeast(0)
+    val hours = safe / 3600
+    val minutes = (safe % 3600) / 60
+    val seconds = safe % 60
+    return if (hours > 0) {
+        String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format(Locale.US, "%02d:%02d", minutes, seconds)
     }
 }

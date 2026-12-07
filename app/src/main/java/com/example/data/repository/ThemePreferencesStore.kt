@@ -2,8 +2,10 @@ package com.example.data.repository
 
 import android.content.Context
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.AppFontStyle
 import com.example.data.model.AppThemeMode
 import com.example.data.model.ReaderThemeMode
 import com.example.data.model.ReaderViewMode
@@ -18,7 +20,8 @@ class ThemePreferencesStore(private val context: Context) {
     private val readerThemeKey = stringPreferencesKey("reader_theme")
     private val languageTagKey = stringPreferencesKey("preferred_language_tag")
     private val readerViewModeKey = stringPreferencesKey("reader_view_mode")
-    private val pendingProfileNameKey = stringPreferencesKey("pending_profile_name")
+    private val fontScaleKey = floatPreferencesKey("font_scale")
+    private val appFontStyleKey = stringPreferencesKey("app_font_style")
 
     val appThemeFlow: Flow<AppThemeMode> = context.themeDataStore.data.map { prefs ->
         AppThemeMode.fromRaw(prefs[appThemeKey])
@@ -36,8 +39,12 @@ class ThemePreferencesStore(private val context: Context) {
         ReaderViewMode.fromRaw(prefs[readerViewModeKey])
     }
 
-    val pendingProfileNameFlow: Flow<String?> = context.themeDataStore.data.map { prefs ->
-        prefs[pendingProfileNameKey]?.trim()?.takeIf { it.isNotEmpty() }
+    val fontScaleFlow: Flow<Float> = context.themeDataStore.data.map { prefs ->
+        (prefs[fontScaleKey] ?: 1.0f).coerceIn(0.85f, 1.35f)
+    }
+
+    val appFontStyleFlow: Flow<AppFontStyle> = context.themeDataStore.data.map { prefs ->
+        AppFontStyle.fromRaw(prefs[appFontStyleKey])
     }
 
     suspend fun setAppTheme(mode: AppThemeMode) {
@@ -64,14 +71,15 @@ class ThemePreferencesStore(private val context: Context) {
         }
     }
 
-    suspend fun setPendingProfileName(name: String?) {
+    suspend fun setFontScale(scale: Float) {
         context.themeDataStore.edit { prefs ->
-            val clean = name?.trim()?.take(80)
-            if (clean.isNullOrEmpty()) {
-                prefs.remove(pendingProfileNameKey)
-            } else {
-                prefs[pendingProfileNameKey] = clean
-            }
+            prefs[fontScaleKey] = scale.coerceIn(0.85f, 1.35f)
+        }
+    }
+
+    suspend fun setAppFontStyle(style: AppFontStyle) {
+        context.themeDataStore.edit { prefs ->
+            prefs[appFontStyleKey] = style.name
         }
     }
 }

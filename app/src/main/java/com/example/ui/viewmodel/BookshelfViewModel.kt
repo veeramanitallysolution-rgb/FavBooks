@@ -1,12 +1,15 @@
 package com.example.ui.viewmodel
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ai.BookAiService
+import com.example.data.model.AppFontStyle
 import com.example.data.model.AppThemeMode
+import com.example.data.model.BookCategory
 import com.example.data.model.BookItem
 import com.example.data.model.BookmarkItem
 import com.example.data.model.BookshelfFilter
@@ -14,19 +17,22 @@ import com.example.data.model.BookshelfSort
 import com.example.data.model.ReaderThemeMode
 import com.example.data.model.ReaderViewMode
 import com.example.data.model.ReadingLogItem
+import com.example.data.model.ReadingStreakSummary
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
 import com.example.data.model.WorldwideLanguages
+import com.example.data.offline.NetworkConnectivityObserver
+import com.example.data.offline.OfflineLibraryState
+import com.example.data.offline.OfflineLibraryStore
 import com.example.data.pdf.LocalPdfTextExtractor
 import com.example.data.pdf.PageWordToken
 import com.example.data.pdf.PdfPageSession
 import com.example.data.pdf.PdfStorageManager
 import com.example.data.repository.BookshelfRepository
 import com.example.data.repository.ThemePreferencesStore
+import com.example.data.sync.ReadingProgressSyncService
+import com.example.data.sync.ReadingSyncUiState
 import com.example.ui.theme.BookSpinePalette
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -40,6 +46,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
@@ -77,6 +84,7 @@ sealed interface LineTranslationUiState {
 }
 
 class BookshelfViewModel(
+    appContext: Context,
     private val repository: BookshelfRepository,
     private val pdfStorage: PdfStorageManager,
     private val themeStore: ThemePreferencesStore,
@@ -84,9 +92,40 @@ class BookshelfViewModel(
     private val aiService: BookAiService = BookAiService()
 ) : ViewModel() {
 
+    private val offlineStore = OfflineLibraryStore(appContext.applicationContext)
+    private val networkObserver = NetworkConnectivityObserver(appContext.applicationContext)
+
+    private val syncService = ReadingProgressSyncService(
+        context = appContext,
+        repository = repository,
+        userId = currentUserId,
+        scope = viewModelScope
+    )
+
+    val syncState: StateFlow<ReadingSyncUiState> = syncService.syncState
+    val isOnline: StateFlow<Boolean> = networkObserver.isOnline
+
+    val offlineLibraryState: StateFlow<OfflineLibraryState> = offlineStore.observeOfflineState(currentUserId)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = OfflineLibraryState()
+        )
+
+    val offlineBookIds: StateFlow<Set<String>> = offlineLibraryState
+        .map { it.offlineBookIds }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptySet()
+        )
+
+    private val _offlinePreparingIds = MutableStateFlow<Set<String>>(emptySet())
+    val offlinePreparingIds: StateFlow<Set<String>> = _offlinePreparingIds.asStateFlow()
+
     val userProfile: StateFlow<UserProfile?> = repository.observeUserProfile(currentUserId)
         .catch { error ->
-            unwrapFirestoreErrorOrRethrow(error, "observeUserProfile")
+            unwrapRepositoryErrorOrRethrow(error, "observeUserProfile")
             emit(null)
         }
         .stateIn(
@@ -95,26 +134,47 @@ class BookshelfViewModel(
             initialValue = null
         )
 
-    val booksState: StateFlow<UiState<List<BookItem>>> = repository.observeBooks(currentUserId)
+    private val remoteBooksFlow = repository.observeBooks(currentUserId)
         .map<List<BookItem>, UiState<List<BookItem>>> { books ->
             UiState.Success(books)
         }
         .catch { error ->
-            val msg = unwrapFirestoreErrorOrRethrow(error, "observeBooks")
+            val msg = unwrapRepositoryErrorOrRethrow(error, "observeBooks")
             emit(UiState.Error(msg))
         }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-            initialValue = UiState.Loading
-        )
+
+    val booksState: StateFlow<UiState<List<BookItem>>> = combine(
+        remoteBooksFlow,
+        offlineLibraryState
+    ) { remoteState, offlineState ->
+        val offlineBooks = offlineState.books.values.map { it.toBookItem() }
+        when (remoteState) {
+            is UiState.Loading -> {
+                if (offlineBooks.isNotEmpty()) UiState.Success(offlineBooks) else UiState.Loading
+            }
+            is UiState.Error -> {
+                if (offlineBooks.isNotEmpty()) UiState.Success(offlineBooks) else remoteState
+            }
+            is UiState.Success -> {
+                val merged = OfflineLibraryStore.mergeBooksWithOfflineCache(
+                    remoteBooks = remoteState.data,
+                    offlineBooks = offlineBooks
+                )
+                UiState.Success(merged)
+            }
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = UiState.Loading
+    )
 
     val bookmarksState: StateFlow<UiState<List<BookmarkItem>>> = repository.observeBookmarks(currentUserId)
         .map<List<BookmarkItem>, UiState<List<BookmarkItem>>> { list ->
             UiState.Success(list.sortedByDescending { it.createdAt?.seconds ?: 0L })
         }
         .catch { error ->
-            val msg = unwrapFirestoreErrorOrRethrow(error, "observeBookmarks")
+            val msg = unwrapRepositoryErrorOrRethrow(error, "observeBookmarks")
             emit(UiState.Error(msg))
         }
         .stateIn(
@@ -128,7 +188,7 @@ class BookshelfViewModel(
             UiState.Success(list.sortedBy { it.dateKey })
         }
         .catch { error ->
-            val msg = unwrapFirestoreErrorOrRethrow(error, "observeReadingLogs")
+            val msg = unwrapRepositoryErrorOrRethrow(error, "observeReadingLogs")
             emit(UiState.Error(msg))
         }
         .stateIn(
@@ -136,6 +196,26 @@ class BookshelfViewModel(
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
             initialValue = UiState.Loading
         )
+
+    val readingStreakState: StateFlow<ReadingStreakSummary> = combine(
+        readingLogsState,
+        userProfile
+    ) { logsState, profile ->
+        val logs = (logsState as? UiState.Success)?.data ?: emptyList()
+        val goalMinutes = (profile?.dailyGoalMinutes?.toInt() ?: 30).coerceIn(1, 600)
+        val storedBest = (profile?.bestStreakDays?.toInt() ?: 0).coerceAtLeast(
+            profile?.streakDays?.toInt() ?: 0
+        )
+        ReadingStreakSummary.calculate(
+            logs = logs,
+            targetMinutes = goalMinutes,
+            storedBestStreak = storedBest
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = ReadingStreakSummary()
+    )
 
     val preferredLanguageTag: StateFlow<String> = themeStore.languageTagFlow
         .stateIn(
@@ -149,6 +229,27 @@ class BookshelfViewModel(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
             initialValue = ReaderViewMode.PAGE_SCROLL
+        )
+
+    val readerTheme: StateFlow<ReaderThemeMode> = themeStore.readerThemeFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = ReaderThemeMode.LIGHT
+        )
+
+    val appFontStyle: StateFlow<AppFontStyle> = themeStore.appFontStyleFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = AppFontStyle.DEFAULT
+        )
+
+    val fontScale: StateFlow<Float> = themeStore.fontScaleFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = 1.0f
         )
 
     private val _searchQuery = MutableStateFlow("")
@@ -233,19 +334,15 @@ class BookshelfViewModel(
     )
 
     init {
+        networkObserver.start()
+        syncService.start()
         viewModelScope.launch {
             val savedLang = runCatching { themeStore.languageTagFlow.first() }.getOrDefault("en")
-            val pendingName = runCatching { themeStore.pendingProfileNameFlow.first() }.getOrNull()
-            Firebase.auth.currentUser?.let { user ->
-                repository.ensureUserProfile(
-                    user = user,
-                    defaultLanguageTag = savedLang,
-                    customDisplayName = pendingName
-                )
-                if (pendingName != null) {
-                    themeStore.setPendingProfileName(null)
-                }
-            }
+            repository.ensureUserProfile(
+                userId = currentUserId,
+                defaultLanguageTag = savedLang
+            )
+            syncService.syncNow("profile_ready")
         }
         viewModelScope.launch {
             userProfile.collect { profile ->
@@ -254,9 +351,23 @@ class BookshelfViewModel(
                     themeStore.setReaderTheme(profile.parsedReaderTheme)
                     themeStore.setPreferredLanguageTag(profile.preferredLanguageTag)
                     themeStore.setReaderViewMode(profile.parsedReaderViewMode)
+                    syncService.applyRemoteProfileHint(profile)
                 }
             }
         }
+        viewModelScope.launch {
+            remoteBooksFlow.collect { state ->
+                if (state is UiState.Success && state.data.isNotEmpty()) {
+                    offlineStore.syncCachedBookMetadata(currentUserId, state.data)
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        syncService.stop()
+        networkObserver.stop()
+        super.onCleared()
     }
 
     fun updateDisplayName(newName: String) {
@@ -282,13 +393,59 @@ class BookshelfViewModel(
         _selectedSort.value = sort
     }
 
-    fun hasLocalPdf(bookId: String): Boolean = pdfStorage.hasLocalPdf(currentUserId, bookId)
+    fun hasLocalPdf(bookId: String): Boolean =
+        pdfStorage.hasLocalPdf(currentUserId, bookId) || offlineStore.hasOfflinePdf(currentUserId, bookId)
 
-    fun getLocalPdfFile(bookId: String): File = pdfStorage.getPdfFile(currentUserId, bookId)
+    fun hasOfflinePdfOnDisk(bookId: String): Boolean =
+        offlineStore.hasOfflinePdf(currentUserId, bookId)
+
+    fun isBookCachedOffline(bookId: String): Boolean =
+        bookId in offlineBookIds.value && offlineStore.hasOfflinePdf(currentUserId, bookId)
+
+    fun getLocalPdfFile(bookId: String): File {
+        val primary = pdfStorage.getPdfFile(currentUserId, bookId)
+        if (primary.exists() && primary.length() > 0L) return primary
+        val offline = offlineStore.getOfflinePdfFile(currentUserId, bookId)
+        return if (offline.exists() && offline.length() > 0L) offline else primary
+    }
 
     fun getCoverFile(bookId: String): File? {
-        val file = pdfStorage.getCoverFile(currentUserId, bookId)
-        return if (file.exists() && file.length() > 0L) file else null
+        val primary = pdfStorage.getCoverFile(currentUserId, bookId)
+        if (primary.exists() && primary.length() > 0L) return primary
+        val offline = offlineStore.getOfflineCoverFile(currentUserId, bookId)
+        return if (offline.exists() && offline.length() > 0L) offline else null
+    }
+
+    fun canOpenBookOfflineOrOnline(bookId: String): Boolean =
+        OfflineLibraryStore.canOpenBook(
+            isOnline = isOnline.value,
+            isMarkedOffline = bookId in offlineBookIds.value,
+            hasLocalOrOfflinePdf = hasLocalPdf(bookId)
+        )
+
+    fun setOfflineAccess(book: BookItem, enabled: Boolean) {
+        if (book.id in _offlinePreparingIds.value) return
+        viewModelScope.launch {
+            if (enabled) {
+                _offlinePreparingIds.update { it + book.id }
+                try {
+                    offlineStore.prepareOfflineBook(currentUserId, book, pdfStorage).fold(
+                        onSuccess = { cached ->
+                            val sizeLabel = OfflineLibraryStore.formatOfflineSize(cached.offlineBundleBytes)
+                            _uiMessages.tryEmit("\"${book.title}\" ready for offline reading ($sizeLabel)")
+                        },
+                        onFailure = { err ->
+                            _uiMessages.tryEmit(err.localizedMessage ?: "Could not save book for offline access")
+                        }
+                    )
+                } finally {
+                    _offlinePreparingIds.update { it - book.id }
+                }
+            } else {
+                offlineStore.removeOfflineBook(currentUserId, book.id)
+                _uiMessages.tryEmit("Removed offline copy for \"${book.title}\"")
+            }
+        }
     }
 
     fun resetBookMediaStates() {
@@ -332,7 +489,8 @@ class BookshelfViewModel(
                 bookTitle = book.title,
                 author = book.author,
                 targetLanguage = languageOption,
-                fallbackPageBitmaps = fallbackBitmaps
+                fallbackPageBitmaps = fallbackBitmaps,
+                isOnline = isOnline.value
             ).fold(
                 onSuccess = { summaryText ->
                     _summaryState.value = SummaryUiState.Success(summaryText, languageOption.tag)
@@ -373,11 +531,14 @@ class BookshelfViewModel(
             _audioPrepState.value = AudioPrepUiState.Loading
             val languageOption = WorldwideLanguages.findByTag(languageTag)
             val pdfFile = getLocalPdfFile(book.id).takeIf { it.exists() }
+            val offlineText = offlineStore.readCachedPageText(currentUserId, book.id, pageIndex)
             aiService.extractPageTextForAudio(
                 pdfFile = pdfFile,
                 pageIndex = pageIndex,
                 pageBitmap = pageBitmap,
-                targetLanguage = languageOption
+                targetLanguage = languageOption,
+                cachedPageText = offlineText,
+                isOnline = isOnline.value
             ).fold(
                 onSuccess = { spokenText ->
                     audioTextCache[cacheKey] = spokenText
@@ -409,11 +570,14 @@ class BookshelfViewModel(
         viewModelScope.launch {
             val languageOption = WorldwideLanguages.findByTag(languageTag)
             val pdfFile = getLocalPdfFile(bookId).takeIf { it.exists() }
+            val offlineText = offlineStore.readCachedPageText(currentUserId, bookId, pageIndex)
             aiService.extractPageTextForAudio(
                 pdfFile = pdfFile,
                 pageIndex = pageIndex,
                 pageBitmap = pageBitmap,
-                targetLanguage = languageOption
+                targetLanguage = languageOption,
+                cachedPageText = offlineText,
+                isOnline = isOnline.value
             ).onSuccess { spokenText ->
                 audioTextCache[cacheKey] = spokenText
             }
@@ -457,7 +621,8 @@ class BookshelfViewModel(
             aiService.extractPageLines(
                 pdfFile = pdfFile,
                 pageIndex = pageIndex,
-                pageBitmap = pageBitmap
+                pageBitmap = pageBitmap,
+                isOnline = isOnline.value
             ).fold(
                 onSuccess = { extracted ->
                     val lines = extracted.map { it.text }
@@ -485,7 +650,8 @@ class BookshelfViewModel(
             val targetLanguage = WorldwideLanguages.findByTag(languageTag)
             aiService.translateLines(
                 lines = lines,
-                targetLanguage = targetLanguage
+                targetLanguage = targetLanguage,
+                isOnline = isOnline.value
             ).fold(
                 onSuccess = { translated ->
                     _lineTranslationState.value = LineTranslationUiState.Success(
@@ -513,6 +679,22 @@ class BookshelfViewModel(
 
     fun setReaderViewMode(mode: ReaderViewMode) {
         updatePreferences(readerViewMode = mode)
+    }
+
+    fun setReaderTheme(mode: ReaderThemeMode) {
+        updatePreferences(readerTheme = mode)
+    }
+
+    fun setAppFontStyle(style: AppFontStyle) {
+        viewModelScope.launch {
+            themeStore.setAppFontStyle(style)
+        }
+    }
+
+    fun setFontScale(scale: Float) {
+        viewModelScope.launch {
+            themeStore.setFontScale(scale)
+        }
     }
 
     fun importPdf(uri: Uri) {
@@ -552,7 +734,7 @@ class BookshelfViewModel(
         }
     }
 
-    fun relinkPdf(bookId: String, uri: Uri) {
+    fun relinkPdf(bookId: String, uri: Uri, markOfflineAfterLink: Boolean = false) {
         if (_isImporting.value) return
         viewModelScope.launch {
             _isImporting.value = true
@@ -566,7 +748,24 @@ class BookshelfViewModel(
                         fileName = imported.fileName,
                         fileSizeBytes = imported.fileSizeBytes
                     ).fold(
-                        onSuccess = { _uiMessages.tryEmit("PDF re-linked and ready to read") },
+                        onSuccess = {
+                            if (markOfflineAfterLink) {
+                                val existingBook = (booksState.value as? UiState.Success)?.data
+                                    ?.firstOrNull { it.id == bookId }
+                                    ?: BookItem(
+                                        id = bookId,
+                                        userId = currentUserId,
+                                        title = imported.title,
+                                        author = imported.author,
+                                        pageCount = imported.pageCount.toLong(),
+                                        fileName = imported.fileName,
+                                        fileSizeBytes = imported.fileSizeBytes
+                                    )
+                                setOfflineAccess(existingBook.copy(pageCount = imported.pageCount.toLong()), true)
+                            } else {
+                                _uiMessages.tryEmit("PDF re-linked and ready to read")
+                            }
+                        },
                         onFailure = { err -> _uiMessages.tryEmit(err.localizedMessage ?: "Failed to update book metadata") }
                     )
                 },
@@ -612,12 +811,70 @@ class BookshelfViewModel(
 
     fun saveReadingProgress(book: BookItem, newPageIndex: Int, pagesTurnedDelta: Int) {
         viewModelScope.launch {
-            repository.updateReadingProgress(
+            val maxPageIdx = (book.totalPagesInt - 1).coerceAtLeast(0)
+            val safePage = newPageIndex.coerceIn(0, maxPageIdx)
+            val isCompleted = safePage >= maxPageIdx
+            val nextCategory = when {
+                isCompleted -> BookCategory.FINISHED
+                book.resolvedCategory == BookCategory.WISHLIST && safePage > 0 -> BookCategory.READING
+                else -> book.resolvedCategory
+            }
+            offlineStore.updateOfflineProgress(
                 userId = currentUserId,
+                bookId = book.id,
+                currentPage = safePage,
+                completed = isCompleted,
+                category = nextCategory
+            )
+            syncService.recordAndSyncBookProgress(
                 book = book,
                 newPageIndex = newPageIndex,
-                pagesTurnedDelta = pagesTurnedDelta,
-                profile = userProfile.value
+                pagesTurnedDelta = pagesTurnedDelta
+            )
+        }
+    }
+
+    fun logReadingMinutes(minutesDelta: Int) {
+        if (minutesDelta <= 0) return
+        viewModelScope.launch {
+            syncService.recordAndSyncReadingMinutes(minutesDelta)
+        }
+    }
+
+    fun syncNow(silent: Boolean = false) {
+        viewModelScope.launch {
+            syncService.syncNow(reason = if (silent) "resume" else "manual").fold(
+                onSuccess = { synced ->
+                    if (!silent) {
+                        val msg = synced.message ?: "Progress & streak synced across devices"
+                        _uiMessages.tryEmit(msg)
+                    }
+                },
+                onFailure = { err ->
+                    if (!silent) {
+                        _uiMessages.tryEmit(err.localizedMessage ?: "Cloud sync paused — queued locally")
+                    }
+                }
+            )
+        }
+    }
+
+    fun updateDailyGoalMinutes(targetMinutes: Int, notifyUser: Boolean = true) {
+        val safeTarget = targetMinutes.coerceIn(5, 600)
+        viewModelScope.launch {
+            repository.updateDailyGoalMinutes(
+                userId = currentUserId,
+                dailyGoalMinutes = safeTarget
+            ).fold(
+                onSuccess = {
+                    syncService.syncNow(reason = "goal_updated")
+                    if (notifyUser) {
+                        _uiMessages.tryEmit("Daily reading goal set to $safeTarget min/day")
+                    }
+                },
+                onFailure = { err ->
+                    _uiMessages.tryEmit(err.localizedMessage ?: "Could not update daily reading goal")
+                }
             )
         }
     }
@@ -647,6 +904,43 @@ class BookshelfViewModel(
         }
     }
 
+    fun updateBookCategory(book: BookItem, category: BookCategory) {
+        viewModelScope.launch {
+            repository.updateBookCategory(currentUserId, book.id, category).fold(
+                onSuccess = {
+                    _uiMessages.tryEmit("Tagged \"${book.title}\" as ${category.label}")
+                },
+                onFailure = { err ->
+                    _uiMessages.tryEmit(err.localizedMessage ?: "Could not update category")
+                }
+            )
+        }
+    }
+
+    fun addWishlistBook(title: String, author: String) {
+        val cleanTitle = title.trim().take(200)
+        if (cleanTitle.isEmpty()) return
+        val cleanAuthor = author.trim().take(120).ifBlank { "Unknown Author" }
+        viewModelScope.launch {
+            val bookId = "bk_wish_${UUID.randomUUID().toString().replace("-", "").take(14)}"
+            val spineColor = BookSpinePalette[kotlin.math.abs(cleanTitle.hashCode()) % BookSpinePalette.size]
+            repository.addBook(
+                userId = currentUserId,
+                bookId = bookId,
+                title = cleanTitle,
+                author = cleanAuthor,
+                pageCount = 1,
+                coverColorHex = spineColor,
+                fileName = "wishlist.pdf",
+                fileSizeBytes = 0L,
+                category = BookCategory.WISHLIST
+            ).fold(
+                onSuccess = { _uiMessages.tryEmit("Added \"$cleanTitle\" to Wishlist") },
+                onFailure = { err -> _uiMessages.tryEmit(err.localizedMessage ?: "Could not add book to Wishlist") }
+            )
+        }
+    }
+
     fun updateBookDetails(bookId: String, title: String, author: String) {
         viewModelScope.launch {
             repository.updateBookDetails(currentUserId, bookId, title, author).fold(
@@ -661,6 +955,7 @@ class BookshelfViewModel(
             repository.deleteBook(currentUserId, bookId).fold(
                 onSuccess = {
                     pdfStorage.deleteLocalBookFiles(currentUserId, bookId)
+                    offlineStore.removeOfflineBook(currentUserId, bookId)
                     _uiMessages.tryEmit("Removed book from shelf")
                 },
                 onFailure = { err -> _uiMessages.tryEmit(err.localizedMessage ?: "Delete failed") }
@@ -694,6 +989,7 @@ class BookshelfViewModel(
 
     fun updatePreferences(
         dailyGoalPages: Int = userProfile.value?.dailyGoalPages?.toInt() ?: 20,
+        dailyGoalMinutes: Int = userProfile.value?.dailyGoalMinutes?.toInt()?.coerceIn(1, 600) ?: 30,
         reminderEnabled: Boolean = userProfile.value?.reminderEnabled ?: false,
         reminderHour: Int = userProfile.value?.reminderHour?.toInt() ?: 20,
         reminderMinute: Int = userProfile.value?.reminderMinute?.toInt() ?: 0,
@@ -710,6 +1006,7 @@ class BookshelfViewModel(
             repository.updatePreferences(
                 userId = currentUserId,
                 dailyGoalPages = dailyGoalPages,
+                dailyGoalMinutes = dailyGoalMinutes,
                 reminderEnabled = reminderEnabled,
                 reminderHour = reminderHour,
                 reminderMinute = reminderMinute,
@@ -717,20 +1014,17 @@ class BookshelfViewModel(
                 readerTheme = readerTheme,
                 preferredLanguageTag = preferredLanguageTag,
                 readerViewMode = readerViewMode
-            ).onFailure { err ->
-                _uiMessages.tryEmit(err.localizedMessage ?: "Could not sync settings")
-            }
+            ).fold(
+                onSuccess = { syncService.syncNow(reason = "preferences_updated") },
+                onFailure = { err -> _uiMessages.tryEmit(err.localizedMessage ?: "Could not sync settings") }
+            )
         }
     }
 
-    private fun unwrapFirestoreErrorOrRethrow(error: Throwable, op: String): String {
-        val firestoreError = generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
-        if (firestoreError == null && error is CancellationException) throw error
-        val rootError = firestoreError ?: error
-        Log.w(TAG, "Error in $op", rootError)
-        return rootError.localizedMessage ?: "Unable to sync with library"
+    private fun unwrapRepositoryErrorOrRethrow(error: Throwable, op: String): String {
+        if (error is CancellationException) throw error
+        Log.w(TAG, "Error in $op", error)
+        return error.localizedMessage ?: "Unable to load library"
     }
 
     companion object {
@@ -745,26 +1039,74 @@ class BookshelfViewModel(
         ): List<BookItem> {
             val trimmed = query.trim().lowercase()
             val searched = if (trimmed.isEmpty()) books else {
-                books.filter {
-                    it.title.lowercase().contains(trimmed) ||
-                        it.author.lowercase().contains(trimmed)
+                val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                books.filter { book ->
+                    val titleLower = book.title.lowercase()
+                    val authorLower = book.author.lowercase()
+                    titleLower.contains(trimmed) ||
+                        authorLower.contains(trimmed) ||
+                        (tokens.size > 1 && tokens.all { token ->
+                            titleLower.contains(token) || authorLower.contains(token)
+                        })
                 }
             }
             val filtered = when (filter) {
                 BookshelfFilter.ALL -> searched.filter { !it.archived }
-                BookshelfFilter.READING -> searched.filter { !it.archived && !it.completed && it.currentPageInt > 0 }
-                BookshelfFilter.COMPLETED -> searched.filter { !it.archived && it.completed }
+                BookshelfFilter.READING -> searched.filter {
+                    !it.archived && it.resolvedCategory == BookCategory.READING
+                }
+                BookshelfFilter.COMPLETED -> searched.filter {
+                    !it.archived && (it.resolvedCategory == BookCategory.FINISHED || it.completed)
+                }
+                BookshelfFilter.WISHLIST -> searched.filter {
+                    !it.archived && it.resolvedCategory == BookCategory.WISHLIST
+                }
                 BookshelfFilter.FAVORITES -> searched.filter { !it.archived && it.favorite }
                 BookshelfFilter.UNREAD -> searched.filter { !it.archived && !it.completed && it.currentPageInt == 0 }
                 BookshelfFilter.ARCHIVED -> searched.filter { it.archived }
             }
             return when (sort) {
-                BookshelfSort.RECENT -> filtered.sortedByDescending {
-                    it.lastReadAt?.seconds ?: it.createdAt?.seconds ?: 0L
-                }
+                BookshelfSort.RECENT -> filtered.sortedWith(
+                    compareByDescending<BookItem> {
+                        it.lastReadAt?.seconds ?: it.updatedAt?.seconds ?: it.createdAt?.seconds ?: 0L
+                    }.thenBy { it.title.lowercase() }
+                )
                 BookshelfSort.TITLE -> filtered.sortedBy { it.title.lowercase() }
-                BookshelfSort.PROGRESS -> filtered.sortedByDescending { it.progressFraction }
+                BookshelfSort.PROGRESS -> filtered.sortedWith(
+                    compareByDescending<BookItem> { it.progressFraction }
+                        .thenBy { it.title.lowercase() }
+                )
             }
+        }
+
+        fun sortCategoryFilters(
+            filters: List<BookshelfFilter>,
+            books: List<BookItem>,
+            sort: BookshelfSort
+        ): List<BookshelfFilter> {
+            val activeBooks = books.filter { !it.archived }
+            val pinnedAll = filters.filter { it == BookshelfFilter.ALL }
+            val sortable = filters.filter { it != BookshelfFilter.ALL }
+            val sorted = when (sort) {
+                BookshelfSort.RECENT -> sortable.sortedWith(
+                    compareByDescending<BookshelfFilter> { filter ->
+                        val matching = applyFilterAndSort(activeBooks, "", filter, BookshelfSort.RECENT)
+                        matching.maxOfOrNull {
+                            it.lastReadAt?.seconds ?: it.updatedAt?.seconds ?: it.createdAt?.seconds ?: 0L
+                        } ?: -1L
+                    }.thenBy { filters.indexOf(it) }
+                )
+                BookshelfSort.TITLE -> sortable.sortedBy { it.label.lowercase() }
+                BookshelfSort.PROGRESS -> sortable.sortedWith(
+                    compareByDescending<BookshelfFilter> { filter ->
+                        val matching = applyFilterAndSort(activeBooks, "", filter, BookshelfSort.PROGRESS)
+                        if (matching.isEmpty()) -1.0 else matching.map { it.progressFraction.toDouble() }.average()
+                    }.thenByDescending { filter ->
+                        applyFilterAndSort(activeBooks, "", filter, BookshelfSort.PROGRESS).size
+                    }.thenBy { it.label.lowercase() }
+                )
+            }
+            return pinnedAll + sorted
         }
     }
 }

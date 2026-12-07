@@ -59,6 +59,7 @@ test("User profile creation, language/viewMode updates, and cross-user isolation
       displayName: "Alice Reader",
       email: "alice@example.com",
       dailyGoalPages: 20,
+      dailyGoalMinutes: 30,
       totalPagesRead: 0,
       streakDays: 0,
       reminderEnabled: false,
@@ -76,6 +77,7 @@ test("User profile creation, language/viewMode updates, and cross-user isolation
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).update({
       dailyGoalPages: 30,
+      dailyGoalMinutes: 45,
       reminderEnabled: true,
       reminderHour: 21,
       reminderMinute: 15,
@@ -87,11 +89,60 @@ test("User profile creation, language/viewMode updates, and cross-user isolation
     })
   );
 
+  // Partial update of dailyGoalMinutes alone succeeds
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      dailyGoalMinutes: 60,
+      updatedAt: pastDate(800),
+    })
+  );
+
+  // Out-of-bounds dailyGoalMinutes rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      dailyGoalMinutes: 0,
+      updatedAt: pastDate(700),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      dailyGoalMinutes: 601,
+      updatedAt: pastDate(600),
+    })
+  );
+
+  // Multi-device streak & sync metrics update succeeds
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      totalPagesRead: 42,
+      streakDays: 3,
+      bestStreakDays: 7,
+      lastReadDate: "2026-11-24",
+      lastSyncedDevice: "Pixel 8 Pro",
+      lastSyncedAt: pastDate(550),
+      updatedAt: pastDate(550),
+    })
+  );
+
+  // Future lastSyncedAt or invalid bestStreakDays rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      bestStreakDays: -1,
+      updatedAt: pastDate(500),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      lastSyncedAt: new Date(Date.now() + 60000),
+      updatedAt: pastDate(450),
+    })
+  );
+
   // Invalid view mode rejected
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).update({
       readerViewMode: "INVALID_MODE",
-      updatedAt: pastDate(500),
+      updatedAt: pastDate(400),
     })
   );
 
@@ -116,9 +167,34 @@ test("Book creation, summary caching, progress update, and security guards", asy
       favorite: false,
       completed: false,
       archived: false,
+      category: "READING",
       lastReadAt: created,
       createdAt: created,
       updatedAt: created,
+    })
+  );
+
+  // Category tag updates succeed
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("books").doc("book_1").update({
+      category: "WISHLIST",
+      completed: false,
+      updatedAt: pastDate(1900),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("books").doc("book_1").update({
+      category: "FINISHED",
+      completed: true,
+      updatedAt: pastDate(1850),
+    })
+  );
+
+  // Invalid category tag rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("books").doc("book_1").update({
+      category: "INVALID_TAG",
+      updatedAt: pastDate(1820),
     })
   );
 
@@ -143,6 +219,7 @@ test("Book creation, summary caching, progress update, and security guards", asy
     aliceDb.collection("users").doc(ALICE_UID).collection("books").doc("book_1").update({
       currentPage: 45,
       completed: false,
+      category: "READING",
       lastReadAt: pastDate(1000),
       updatedAt: pastDate(1000),
     })
@@ -192,6 +269,24 @@ test("Bookmarks and ReadingLogs enforce ownership and parent validation", async 
       minutesRead: 22,
       createdAt: created,
       updatedAt: created,
+    })
+  );
+
+  // Minutes-only reading log creation & increment succeed
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("readingLogs").doc("2026-11-24").set({
+      userId: ALICE_UID,
+      dateKey: "2026-11-24",
+      pagesRead: 0,
+      minutesRead: 5,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("readingLogs").doc("2026-11-24").update({
+      minutesRead: 12,
+      updatedAt: pastDate(500),
     })
   );
 });

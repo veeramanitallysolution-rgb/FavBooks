@@ -7,8 +7,10 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import com.example.data.model.AppFontStyle
 import com.example.data.model.AppThemeMode
 
 private val BookshelfLightColorScheme = lightColorScheme(
@@ -58,6 +60,9 @@ private val BookshelfDarkColorScheme = darkColorScheme(
 @Composable
 fun DigitalBookshelfTheme(
     appThemeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    appFontStyle: AppFontStyle = AppFontStyle.DEFAULT,
+    fontScale: Float = 1.0f,
+    forceLightSystemBars: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val darkTheme = when (appThemeMode) {
@@ -67,21 +72,25 @@ fun DigitalBookshelfTheme(
     }
 
     val colorScheme = if (darkTheme) BookshelfDarkColorScheme else BookshelfLightColorScheme
+    val typography = remember(appFontStyle, fontScale) {
+        buildBookshelfTypography(fontStyle = appFontStyle, fontScale = fontScale)
+    }
 
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
             val activity = view.context as? Activity ?: return@SideEffect
             WindowCompat.getInsetsController(activity.window, view).apply {
-                isAppearanceLightStatusBars = !darkTheme
-                isAppearanceLightNavigationBars = !darkTheme
+                val useLightBars = forceLightSystemBars || !darkTheme
+                isAppearanceLightStatusBars = useLightBars
+                isAppearanceLightNavigationBars = useLightBars
             }
         }
     }
 
     MaterialTheme(
         colorScheme = colorScheme,
-        typography = BookshelfTypography,
+        typography = typography,
         content = content
     )
 }

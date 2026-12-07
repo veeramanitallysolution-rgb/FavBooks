@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -65,6 +66,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +78,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -83,9 +86,15 @@ import com.example.audio.BookAudioPlayer
 import com.example.data.model.BookItem
 import com.example.data.model.WorldwideLanguages
 import com.example.data.pdf.PdfPageSession
+import com.example.ui.theme.GlassmorphicBackdrop
+import com.example.ui.theme.glassBorderBrush
+import com.example.ui.theme.glassCardBrush
+import com.example.ui.theme.glassPillSurfaceColor
+import com.example.ui.theme.isAppDarkTheme
 import com.example.ui.viewmodel.AudioPrepUiState
 import com.example.ui.viewmodel.BookshelfViewModel
 import com.example.ui.viewmodel.SummaryUiState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -125,9 +134,30 @@ fun BookAudioPlayScreen(
     var autoPlayPendingPage by remember { mutableStateOf<Int?>(null) }
     var continuousFullBookPlay by remember { mutableStateOf(true) }
     var activeAudioSourceLabel by remember { mutableStateOf("No audio playing yet") }
+    var listenActiveSeconds by remember(book.id) { mutableIntStateOf(0) }
+    var listenMinutesLogged by remember(book.id) { mutableIntStateOf(0) }
+    val currentIsPlaying by rememberUpdatedState(playbackState.isPlaying)
+
+    LaunchedEffect(book.id) {
+        while (true) {
+            delay(1000L)
+            if (currentIsPlaying) {
+                listenActiveSeconds += 1
+                if (listenActiveSeconds >= 60) {
+                    listenActiveSeconds -= 60
+                    listenMinutesLogged += 1
+                    viewModel.logReadingMinutes(1)
+                }
+            }
+        }
+    }
 
     DisposableEffect(audioPlayer, session) {
         onDispose {
+            if (listenMinutesLogged == 0 && listenActiveSeconds >= 20) {
+                listenMinutesLogged += 1
+                viewModel.logReadingMinutes(1)
+            }
             audioPlayer.close()
             session.close()
         }
@@ -254,22 +284,31 @@ fun BookAudioPlayScreen(
         launchPageAudio(currentPageIndex)
     }
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 2.dp
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+    val isDark = isAppDarkTheme()
+    Box(modifier = modifier.fillMaxSize()) {
+        GlassmorphicBackdrop(isDark = isDark)
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = Color.Transparent,
+            topBar = {
+                Surface(
+                    color = glassPillSurfaceColor(isDark),
+                    border = BorderStroke(1.dp, glassBorderBrush(isDark)),
+                    tonalElevation = 0.dp
                 ) {
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .widthIn(max = 760.dp)
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                     IconButton(
                         onClick = {
                             audioPlayer.stop()
@@ -353,6 +392,7 @@ fun BookAudioPlayScreen(
                         Text("Read", style = MaterialTheme.typography.labelLarge)
                     }
                 }
+                }
             }
         }
     ) { innerPadding ->
@@ -375,20 +415,14 @@ fun BookAudioPlayScreen(
                 val spineColor = parseHexColor(book.coverColorHex, MaterialTheme.colorScheme.primary)
                 Card(
                     shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                    colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+                    border = BorderStroke(1.dp, glassBorderBrush(isDark)),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(
-                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
-                                        MaterialTheme.colorScheme.surface
-                                    )
-                                )
-                            )
+                            .background(glassCardBrush(isDark, highlighted = true))
                             .padding(16.dp),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -455,13 +489,15 @@ fun BookAudioPlayScreen(
                 // Book Small Summary Card
                 Card(
                     shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+                    border = BorderStroke(1.dp, glassBorderBrush(isDark)),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     modifier = Modifier.testTag("book_summary_card")
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .background(glassCardBrush(isDark))
                             .padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
@@ -639,13 +675,15 @@ fun BookAudioPlayScreen(
                 // Audio Player & Page Narration Card
                 Card(
                     shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+                    border = BorderStroke(1.dp, glassBorderBrush(isDark)),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     modifier = Modifier.testTag("audio_player_card")
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .background(glassCardBrush(isDark))
                             .padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
@@ -757,13 +795,38 @@ fun BookAudioPlayScreen(
                             FilterChip(
                                 selected = continuousFullBookPlay,
                                 onClick = { continuousFullBookPlay = true },
-                                label = { Text("Play Full Book (Auto-Next)") },
-                                modifier = Modifier.weight(1f).testTag("full_book_play_mode_chip")
+                                label = {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Full Book",
+                                            maxLines = 1,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("full_book_play_mode_chip")
                             )
                             FilterChip(
                                 selected = !continuousFullBookPlay,
                                 onClick = { continuousFullBookPlay = false },
-                                label = { Text("Single Page Only") }
+                                label = {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Single Page",
+                                            maxLines = 1,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
                             )
                         }
 
@@ -890,7 +953,7 @@ fun BookAudioPlayScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
                         ) {
                             rates.forEach { rate ->
                                 FilterChip(
@@ -904,5 +967,6 @@ fun BookAudioPlayScreen(
                 }
             }
         }
+    }
     }
 }
